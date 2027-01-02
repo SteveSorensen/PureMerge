@@ -89,55 +89,18 @@ public struct AIConfiguration: Codable, Hashable, Sendable {
 }
 
 public struct KeychainStore: Sendable {
-    private let service = "com.stevesorensen.MediaManager.ai"
-    private let legacyService = "com.stevesorensen.PureMerge.ai"
+    private let localStore: LocalAPIKeyStore
 
-    public init() {}
+    public init(fileURL: URL? = nil) {
+        self.localStore = LocalAPIKeyStore(fileURL: fileURL)
+    }
 
     public func saveAPIKey(_ key: String, for provider: AIProviderKind) throws {
-        let account = provider.rawValue
-        let data = Data(key.utf8)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        SecItemDelete(query as CFDictionary)
-        guard !key.isEmpty else { return }
-
-        var addQuery = query
-        addQuery[kSecValueData as String] = data
-        let status = SecItemAdd(addQuery as CFDictionary, nil)
-        guard status == errSecSuccess else {
-            throw AIServiceError.keychainError(status)
-        }
+        try localStore.saveAIAPIKey(key, for: provider)
     }
 
     public func loadAPIKey(for provider: AIProviderKind) -> String {
-        if let current = readKey(forService: service, account: provider.rawValue), !current.isEmpty {
-            return current
-        }
-        if let legacy = readKey(forService: legacyService, account: provider.rawValue), !legacy.isEmpty {
-            try? saveAPIKey(legacy, for: provider)
-            return legacy
-        }
-        return ""
-    }
-
-    private func readKey(forService serviceName: String, account: String) -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: serviceName,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess, let data = item as? Data, let str = String(data: data, encoding: .utf8) else {
-            return nil
-        }
-        return str
+        localStore.loadAIAPIKey(for: provider)
     }
 }
 

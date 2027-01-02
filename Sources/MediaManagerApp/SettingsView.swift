@@ -78,9 +78,9 @@ struct AISettingsTab: View {
                         HStack(spacing: 6) {
                             Group {
                                 if revealKey {
-                                    TextField("", text: $apiKeyDraft, prompt: Text("Paste key (stored in Keychain)"))
+                                    TextField("", text: $apiKeyDraft, prompt: Text("Paste key (stored in api-keys.json)"))
                                 } else {
-                                    SecureField("", text: $apiKeyDraft, prompt: Text("Paste key (stored in Keychain)"))
+                                    SecureField("", text: $apiKeyDraft, prompt: Text("Paste key (stored in api-keys.json)"))
                                 }
                             }
                             .labelsHidden()
@@ -245,9 +245,9 @@ struct IntegrationsSettingsTab: View {
                     HStack(spacing: 6) {
                         Group {
                             if revealKey {
-                                TextField("", text: $apiKeyDraft, prompt: Text("Jellyfin API Key (Keychain)"))
+                                TextField("", text: $apiKeyDraft, prompt: Text("Jellyfin API Key (api-keys.json)"))
                             } else {
-                                SecureField("", text: $apiKeyDraft, prompt: Text("Jellyfin API Key (Keychain)"))
+                                SecureField("", text: $apiKeyDraft, prompt: Text("Jellyfin API Key (api-keys.json)"))
                             }
                         }
                         .labelsHidden()
@@ -303,7 +303,7 @@ struct IntegrationsSettingsTab: View {
             } header: {
                 Text("Jellyfin Media Server")
             } footer: {
-                Text("Auto-detected when Jellyfin is installed locally. Generate an API key in Jellyfin Dashboard → API Keys. Stored securely in macOS Keychain.")
+                Text("Auto-detected when Jellyfin is installed locally. Generate an API key in Jellyfin Dashboard → API Keys. Stored locally in ~/Library/Application Support/MediaManager/api-keys.json (no Keychain prompts).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

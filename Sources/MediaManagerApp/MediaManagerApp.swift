@@ -96,12 +96,19 @@ struct MediaManagerApp: App {
 
                 if model.mediaMigrationAvailability.isAvailable {
                     Divider()
-                    Button("Media Migration") {
+                    Button("Migration") {
                         model.activeSection = .mediaMigration
                         model.activeFileDiffNode = nil
                     }
                     .keyboardShortcut("4", modifiers: [.command, .option])
                 }
+
+                Divider()
+                Button("System") {
+                    model.activeSection = .systemCare
+                    model.activeFileDiffNode = nil
+                }
+                .keyboardShortcut("5", modifiers: [.command, .option])
             }
         }
 
@@ -170,6 +177,8 @@ struct ContentView: View {
                         MediaMigrationView(model: model, migration: model.mediaMigration)
                     } else if model.activeSection == .cloudEvict {
                         CloudEvictView(model: model, evictModel: model.cloudEvict)
+                    } else if model.activeSection == .systemCare {
+                        SystemCareView(model: model, care: model.systemCare)
                     } else {
                         ToolbarView(model: model, isSidebarCollapsed: $isSidebarCollapsed)
 
@@ -227,6 +236,11 @@ struct ContentView: View {
                 model.showAIModal = false
             }
         }
+        .sheet(isPresented: $model.showMissingAPIKeysSheet) {
+            MissingAPIKeysSheet(model: model) {
+                model.showMissingAPIKeysSheet = false
+            }
+        }
         .sheet(item: Binding(
             get: { model.pendingSyncPlan.map { SyncPlanSheetWrapper(plan: $0) } },
             set: { if $0 == nil { model.pendingSyncPlan = nil } }
@@ -249,6 +263,7 @@ struct ContentView: View {
         }
         .task {
             model.processCommandLineArguments()
+            model.checkMissingAPIKeysOnLaunch()
             // Run fast local startup tasks concurrently; never invoke rclone or probe external/cloud drives at launch
             async let countsTask: Void = model.refreshSidebarCounts()
             async let compareTask: Void = model.runCompare()
@@ -975,6 +990,300 @@ struct SyncPreviewSheet: View {
         case .trashRight, .trashLeft: return model.theme.dangerColor.swiftUIColor
         case .updateRight, .updateLeft: return model.theme.modifiedColor.swiftUIColor
         case .copyRight, .copyLeft: return model.theme.leftOnlyColor.swiftUIColor
+        }
+    }
+}
+
+struct MissingAPIKeysSheet: View {
+    @Bindable var model: WorkspaceModel
+    let onDismiss: () -> Void
+
+    @State private var jellyfinKey: String = ""
+    @State private var aiKey: String = ""
+    @State private var showJellyfinKey = false
+    @State private var showAIKey = false
+    @State private var isTesting = false
+    @State private var jellyfinTestResult: (ok: Bool, message: String)?
+    @State private var aiTestResult: (ok: Bool, message: String)?
+
+    private var needsJellyfin: Bool { model.isJellyfinKeyMissing }
+    private var needsAI: Bool { model.isAIKeyMissing }
+
+    private var canSave: Bool {
+        !jellyfinKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+        !aiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        let theme = model.theme
+
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 10) {
+                Image(systemName: "key.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(theme.accentColor.swiftUIColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("API Keys Required")
+                        .font(.system(size: 16, weight: .semibold))
+                    Text("Enter your missing API keys before starting transfers so unattended runs never stall.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                // Jellyfin API Key
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text("Jellyfin API Key")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(needsJellyfin ? "Missing" : "Saved")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(needsJellyfin ? theme.dangerColor.swiftUIColor : .green)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                (needsJellyfin ? theme.dangerColor.swiftUIColor : Color.green).opacity(0.14),
+                                in: Capsule()
+                            )
+                        Spacer()
+                        Text(model.externalDrives.jellyfinConfig.serverURL)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    HStack(spacing: 6) {
+                        Group {
+                            if showJellyfinKey {
+                                TextField("Paste Jellyfin API key…", text: $jellyfinKey)
+                            } else {
+                                SecureField("Paste Jellyfin API key…", text: $jellyfinKey)
+                            }
+                        }
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        .onChange(of: jellyfinKey) { _, _ in jellyfinTestResult = nil }
+
+                        Button {
+                            showJellyfinKey.toggle()
+                        } label: {
+                            Image(systemName: showJellyfinKey ? "eye.slash" : "eye")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 28, height: 24)
+                        }
+                        .buttonStyle(.purePlain)
+                        .help(showJellyfinKey ? "Hide key" : "Show key")
+                    }
+
+                    if let res = jellyfinTestResult {
+                        Label(res.message, systemImage: res.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(res.ok ? .green : theme.dangerColor.swiftUIColor)
+                    } else {
+                        Text("Find it in Jellyfin Dashboard → API Keys.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(12)
+                .background(theme.subtleBG, in: RoundedRectangle(cornerRadius: 8))
+
+                // Gemini / Active AI Provider API Key
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text("\(model.aiConfig.provider.rawValue) API Key")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(needsAI ? "Missing" : "Saved")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(needsAI ? theme.dangerColor.swiftUIColor : .green)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                (needsAI ? theme.dangerColor.swiftUIColor : Color.green).opacity(0.14),
+                                in: Capsule()
+                            )
+                        Spacer()
+                    }
+
+                    HStack(spacing: 6) {
+                        Group {
+                            if showAIKey {
+                                TextField("Paste \(model.aiConfig.provider.rawValue) API key…", text: $aiKey)
+                            } else {
+                                SecureField("Paste \(model.aiConfig.provider.rawValue) API key…", text: $aiKey)
+                            }
+                        }
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        .onChange(of: aiKey) { _, _ in aiTestResult = nil }
+
+                        Button {
+                            showAIKey.toggle()
+                        } label: {
+                            Image(systemName: showAIKey ? "eye.slash" : "eye")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 28, height: 24)
+                        }
+                        .buttonStyle(.purePlain)
+                        .help(showAIKey ? "Hide key" : "Show key")
+                    }
+
+                    if let res = aiTestResult {
+                        Label(res.message, systemImage: res.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(res.ok ? .green : theme.dangerColor.swiftUIColor)
+                    } else {
+                        Text("Used for Pure AI metadata lookups and sync audits.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(12)
+                .background(theme.subtleBG, in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            HStack(spacing: 6) {
+                Image(systemName: "lock.doc")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Text("Saved locally to ~/Library/Application Support/MediaManager/api-keys.json (0600, no Keychain prompts).")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    testBothKeys()
+                } label: {
+                    HStack(spacing: 6) {
+                        if isTesting {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "checkmark.shield")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        Text(isTesting ? "Testing…" : "Test Keys")
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 12)
+                    .frame(height: 30)
+                    .background(theme.subtleBG, in: RoundedRectangle(cornerRadius: 7))
+                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.secondary.opacity(0.22), lineWidth: 1))
+                }
+                .buttonStyle(.purePlain)
+                .disabled(!canSave || isTesting)
+
+                Spacer()
+
+                Button(action: onDismiss) {
+                    Text("Skip for Now")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 12)
+                        .frame(height: 30)
+                        .background(theme.subtleBG, in: RoundedRectangle(cornerRadius: 7))
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.secondary.opacity(0.22), lineWidth: 1))
+                }
+                .buttonStyle(.purePlain)
+                .keyboardShortcut(.cancelAction)
+
+                Button {
+                    saveKeys()
+                } label: {
+                    Text("Save Keys")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(theme.accentForeground)
+                        .padding(.horizontal, 14)
+                        .frame(height: 30)
+                        .background(
+                            canSave ? theme.accentColor.swiftUIColor : Color.secondary.opacity(0.35),
+                            in: RoundedRectangle(cornerRadius: 7)
+                        )
+                }
+                .buttonStyle(.purePlain)
+                .keyboardShortcut(.defaultAction)
+                .disabled(!canSave || isTesting)
+            }
+        }
+        .padding(20)
+        .frame(width: 500)
+        .background(theme.windowBG)
+        .onAppear {
+            jellyfinKey = JellyfinKeychainStore().loadAPIKey()
+            aiKey = KeychainStore().loadAPIKey(for: model.aiConfig.provider)
+        }
+    }
+
+    private func testBothKeys() {
+        let trimmedJF = jellyfinKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedAI = aiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let serverURL = model.externalDrives.jellyfinConfig.serverURL
+        let aiConfig = model.aiConfig
+
+        // Persist entered keys first so AIService and JellyfinService test against them cleanly.
+        do {
+            if !trimmedJF.isEmpty {
+                try JellyfinKeychainStore().saveAPIKey(trimmedJF)
+            }
+            if !trimmedAI.isEmpty {
+                try KeychainStore().saveAPIKey(trimmedAI, for: aiConfig.provider)
+            }
+        } catch {
+            model.showToast("Failed to save API keys: \(error.localizedDescription)")
+            return
+        }
+
+        isTesting = true
+        jellyfinTestResult = nil
+        aiTestResult = nil
+
+        Task {
+            defer { isTesting = false }
+
+            async let jfCheck: (Bool, String) = {
+                guard !trimmedJF.isEmpty else { return (false, "No Jellyfin API key entered.") }
+                do {
+                    let folders = try await JellyfinService().fetchVirtualFolders(serverURL: serverURL, apiKey: trimmedJF)
+                    return (true, "Connected · \(folders.count) \(folders.count == 1 ? "library" : "libraries") accessible")
+                } catch {
+                    return (false, error.localizedDescription)
+                }
+            }()
+
+            async let aiCheck: (Bool, String) = {
+                guard !trimmedAI.isEmpty else { return (false, "No \(aiConfig.provider.rawValue) API key entered.") }
+                do {
+                    let models = try await AIService().fetchAvailableModels(config: aiConfig)
+                    return (true, "Connected · \(models.count) models available")
+                } catch {
+                    return (false, error.localizedDescription)
+                }
+            }()
+
+            let (jfRes, aiRes) = await (jfCheck, aiCheck)
+            jellyfinTestResult = jfRes
+            aiTestResult = aiRes
+        }
+    }
+
+    private func saveKeys() {
+        let trimmedJF = jellyfinKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedAI = aiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            if !trimmedJF.isEmpty {
+                try JellyfinKeychainStore().saveAPIKey(trimmedJF)
+            }
+            if !trimmedAI.isEmpty {
+                try KeychainStore().saveAPIKey(trimmedAI, for: model.aiConfig.provider)
+            }
+            model.showToast("API keys saved to api-keys.json")
+            onDismiss()
+        } catch {
+            model.showToast("Failed to save API keys: \(error.localizedDescription)")
         }
     }
 }

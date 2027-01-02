@@ -23,12 +23,14 @@ final class WorkspaceModel {
         case externalDrives
         case mediaMigration
         case cloudEvict
+        case systemCare
     }
 
     var activeSection: MainSection = .compare
     let externalDrives = ExternalDrivesModel()
     let mediaMigration = MediaMigrationModel()
     let cloudEvict = CloudEvictModel()
+    let systemCare = SystemCareModel()
     var mediaMigrationAvailability: MediaMigrationAvailability = MediaMigrationAvailability(
         hasExternalDrives: false,
         hasGoogleDriveRclone: false,
@@ -85,7 +87,26 @@ final class WorkspaceModel {
     var pendingSyncPlan: SyncPlan?
     var pendingMoveRequest: PendingMoveRequest?
     var showAIModal = false
+    var showMissingAPIKeysSheet = false
     var renamingSessionID: UUID?
+
+    var isJellyfinKeyMissing: Bool {
+        externalDrives.jellyfinConfig.isEnabled
+            && JellyfinService().detectLocalInstallation().installed
+            && externalDrives.jellyfinKeychain.loadAPIKey().isEmpty
+    }
+
+    var isAIKeyMissing: Bool {
+        aiConfig.isEnabled
+            && aiConfig.provider.requiresAPIKey
+            && KeychainStore().loadAPIKey(for: aiConfig.provider).isEmpty
+    }
+
+    func checkMissingAPIKeysOnLaunch() {
+        if isJellyfinKeyMissing || isAIKeyMissing {
+            showMissingAPIKeysSheet = true
+        }
+    }
 
     // File-level Diff & Hunk Merge state
     var activeFileDiffNode: DiffNode?

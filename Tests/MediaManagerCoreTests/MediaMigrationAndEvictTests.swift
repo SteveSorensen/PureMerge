@@ -134,4 +134,39 @@ struct MediaMigrationAndEvictTests {
         #expect(abs((MediaMigrationEngine.parseFFmpegTimeSeconds(from: ffmpegLine) ?? 0) - 3600.5) < 0.01)
         #expect(MediaMigrationEngine.parseFFmpegSpeed(from: ffmpegLine) == "14.4x")
     }
+
+    @Test("Rolling 24-hour upload quota spans midnight and computes exact next availability time")
+    func rolling24HourQuotaTracking() {
+        let base = Date(timeIntervalSince1970: 1_798_800_000)
+        var state = MediaMigrationState()
+        let cap: Int64 = 680_000_000_000
+
+        // Upload 400 GB at T+0h, 300 GB at T+6h -> total 700 GB (over 680 GB cap)
+        state.recordUpload(bytes: 400_000_000_000, at: base)
+        state.recordUpload(bytes: 300_000_000_000, at: base.addingTimeInterval(6 * 3600))
+
+        // At T+10h (even if across midnight), rolling 24h is still 700 GB
+        let checkAt10h = base.addingTimeInterval(10 * 3600)
+        #expect(state.uploadedBytesLast24Hours(at: checkAt10h) == 700_000_000_000)
+
+        // Next available slot should be when the first 400 GB ages out at T+24h
+        let nextSlot = state.nextQuotaAvailabilityDate(capBytes: cap, at: checkAt10h)
+        #expect(nextSlot == base.addingTimeInterval(24 * 3600))
+
+        // At T+24h+1s, the first 400 GB has aged out -> 300 GB remaining (under cap)
+        let afterExpiry = base.addingTimeInterval(24 * 3600 + 1)
+        #expect(state.uploadedBytesLast24Hours(at: afterExpiry) == 300_000_000_000)
+        #expect(state.nextQuotaAvailabilityDate(capBytes: cap, at: afterExpiry) == nil)
+    }
+
+    @Test("Google Drive 403 upload quota errors are detected without false positives")
+    func googleQuotaErrorDetection() {
+        let rcloneQuotaErr = "ERROR : movie.mp4: Failed to copy: googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded"
+        let rcloneStopErr = "Fatal error: upload limit reached (--drive-stop-on-upload-limit)"
+        let normalNetErr = "ERROR : movie.mp4: Failed to copy: dial tcp: lookup www.googleapis.com: no such host"
+
+        #expect(MediaMigrationEngine.isGoogleUploadQuotaError(rcloneQuotaErr) == true)
+        #expect(MediaMigrationEngine.isGoogleUploadQuotaError(rcloneStopErr) == true)
+        #expect(MediaMigrationEngine.isGoogleUploadQuotaError(normalNetErr) == false)
+    }
 }

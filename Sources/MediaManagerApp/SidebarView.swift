@@ -41,6 +41,8 @@ struct SidebarView: View {
                         if model.mediaMigrationAvailability.isAvailable {
                             mediaMigrationRow
                         }
+
+                        systemCareRow
                     }
 
                     if !model.savedSessions.isEmpty {
@@ -214,7 +216,7 @@ struct SidebarView: View {
                     .foregroundStyle(isRunning ? Color.green : theme.sidebarPrimaryFG)
             }
 
-            Text("Media Migration")
+            Text("Migration")
                 .font(.system(size: theme.bodyFontSize, weight: .medium))
                 .lineLimit(1)
                 .foregroundStyle(theme.sidebarPrimaryFG)
@@ -234,6 +236,51 @@ struct SidebarView: View {
         .contentShape(Rectangle())
         .onTapGesture {
             model.activeSection = .mediaMigration
+            model.activeFileDiffNode = nil
+        }
+    }
+
+    @ViewBuilder
+    private var systemCareRow: some View {
+        let theme = model.theme
+        let isSelected = model.activeSection == .systemCare
+        let reclaimable = model.systemCare.totalReclaimableBytes
+
+        HStack(spacing: 6) {
+            Image(systemName: "wrench.and.screwdriver")
+                .font(.system(size: theme.uiIconSize * 0.85, weight: .semibold))
+                .foregroundStyle(theme.sidebarAccentIcon)
+                .frame(width: theme.uiIconSize)
+
+            if reclaimable > 0 {
+                Text(ByteCountFormatter.string(fromByteCount: reclaimable, countStyle: .file))
+                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                    .padding(.horizontal, 6)
+                    .frame(minWidth: 20, minHeight: 20)
+                    .background(theme.sidebarPrimaryFG.opacity(0.14), in: Capsule())
+                    .foregroundStyle(theme.sidebarPrimaryFG)
+            }
+
+            Text("System")
+                .font(.system(size: theme.bodyFontSize, weight: .medium))
+                .lineLimit(1)
+                .foregroundStyle(theme.sidebarPrimaryFG)
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(isSelected ? theme.sidebarSelectedBG : .clear)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(isSelected ? theme.sidebarSelectedBorder : .clear, lineWidth: 1)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            model.activeSection = .systemCare
             model.activeFileDiffNode = nil
         }
     }

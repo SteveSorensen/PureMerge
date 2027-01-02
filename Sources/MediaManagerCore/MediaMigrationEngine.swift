@@ -66,6 +66,7 @@ public enum MediaMigrationError: LocalizedError, Sendable {
     case toolMissing(String)
     case transcodeFailed(String)
     case uploadFailed(String)
+    case googleQuotaExceeded(String)
     case checksumFailed(String)
     case cancelled
 
@@ -82,6 +83,7 @@ public enum MediaMigrationError: LocalizedError, Sendable {
         case .toolMissing(let tool): return "Required tool not found: \(tool)"
         case .transcodeFailed(let msg): return "HEVC transcode failed: \(msg)"
         case .uploadFailed(let msg): return "rclone upload failed: \(msg)"
+        case .googleQuotaExceeded(let msg): return "Google Drive 24-hour upload quota reached: \(msg)"
         case .checksumFailed(let msg): return "rclone check failed (source untouched): \(msg)"
         case .cancelled: return "Migration paused by user."
         }
@@ -382,6 +384,7 @@ public struct MediaMigrationEngine: Sendable {
         let rcloneCommonArgs: [String] = {
             var args = [
                 "--drive-chunk-size", "\(max(8, config.rcloneChunkSizeMB))M",
+                "--drive-stop-on-upload-limit",
                 "--timeout", "2m",
                 "--contimeout", "30s",
                 "--low-level-retries", "10",
@@ -433,7 +436,12 @@ public struct MediaMigrationEngine: Sendable {
                         }
                     }
                 )
-                guard code == 0 else { throw MediaMigrationError.uploadFailed(err) }
+                if code != 0 {
+                    if Self.isGoogleUploadQuotaError(err) {
+                        throw MediaMigrationError.googleQuotaExceeded(err)
+                    }
+                    throw MediaMigrationError.uploadFailed(err)
+                }
             } else {
                 // Upload sidecars first (tiny), then video directly from sourcePath
                 if sidecarsExported > 0 {
@@ -441,7 +449,12 @@ public struct MediaMigrationEngine: Sendable {
                         executable: rcloneBin,
                         arguments: ["copy", scratchRoot.path, config.rcloneRemoteDest] + rcloneCommonArgs
                     )
-                    guard sCode == 0 else { throw MediaMigrationError.uploadFailed(sErr) }
+                    if sCode != 0 {
+                        if Self.isGoogleUploadQuotaError(sErr) {
+                            throw MediaMigrationError.googleQuotaExceeded(sErr)
+                        }
+                        throw MediaMigrationError.uploadFailed(sErr)
+                    }
                 }
                 let remoteFileSpec = Self.joinRemote(config.rcloneRemoteDest, filename: remoteFilename)
                 let videoUploadStart = CFAbsoluteTimeGetCurrent()
@@ -464,7 +477,12 @@ public struct MediaMigrationEngine: Sendable {
                         }
                     }
                 )
-                guard vCode == 0 else { throw MediaMigrationError.uploadFailed(vErr) }
+                if vCode != 0 {
+                    if Self.isGoogleUploadQuotaError(vErr) {
+                        throw MediaMigrationError.googleQuotaExceeded(vErr)
+                    }
+                    throw MediaMigrationError.uploadFailed(vErr)
+                }
             }
         }
 
@@ -849,6 +867,19 @@ public struct MediaMigrationEngine: Sendable {
     }
 
     // MARK: - Helpers
+
+    /// Detects Google Drive 750 GB daily upload limit / 403 userRateLimitExceeded responses from rclone stderr.
+    public static func isGoogleUploadQuotaError(_ stderr: String) -> Bool {
+        let lower = stderr.lowercased()
+        if lower.contains("userratelimitexceeded") { return true }
+        if lower.contains("upload limit") { return true }
+        if lower.contains("quotaexceeded") || lower.contains("quota exceeded") { return true }
+        if lower.contains("daily limit") { return true }
+        if lower.contains("rate limit exceeded") && (lower.contains("403") || lower.contains("googleapi")) {
+            return true
+        }
+        return false
+    }
 
     private static func escapeXML(_ raw: String) -> String {
         raw

@@ -232,22 +232,46 @@ public struct MediaMigrationItem: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
+public struct UploadLedgerEntry: Codable, Hashable, Sendable {
+    public let timestamp: Date
+    public let bytes: Int64
+
+    public init(timestamp: Date, bytes: Int64) {
+        self.timestamp = timestamp
+        self.bytes = bytes
+    }
+}
+
 public struct MediaMigrationState: Codable, Sendable {
+    public static let rollingQuotaWindowSeconds: TimeInterval = 24 * 60 * 60
+
     public var config: MediaMigrationConfig
     public var items: [MediaMigrationItem]
     public var dailyUploadedBytes: [String: Int64]
+    public var recentUploads: [UploadLedgerEntry]
     public var lastUpdated: Date
 
     public init(
         config: MediaMigrationConfig = MediaMigrationConfig(),
         items: [MediaMigrationItem] = [],
         dailyUploadedBytes: [String: Int64] = [:],
+        recentUploads: [UploadLedgerEntry] = [],
         lastUpdated: Date = Date()
     ) {
         self.config = config
         self.items = items
         self.dailyUploadedBytes = dailyUploadedBytes
+        self.recentUploads = recentUploads
         self.lastUpdated = lastUpdated
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.config = try c.decodeIfPresent(MediaMigrationConfig.self, forKey: .config) ?? MediaMigrationConfig()
+        self.items = try c.decodeIfPresent([MediaMigrationItem].self, forKey: .items) ?? []
+        self.dailyUploadedBytes = try c.decodeIfPresent([String: Int64].self, forKey: .dailyUploadedBytes) ?? [:]
+        self.recentUploads = try c.decodeIfPresent([UploadLedgerEntry].self, forKey: .recentUploads) ?? []
+        self.lastUpdated = try c.decodeIfPresent(Date.self, forKey: .lastUpdated) ?? Date()
     }
 
     public static func dayKey(for date: Date = Date()) -> String {
@@ -259,6 +283,63 @@ public struct MediaMigrationState: Codable, Sendable {
 
     public func uploadedBytesToday(at date: Date = Date()) -> Int64 {
         dailyUploadedBytes[Self.dayKey(for: date)] ?? 0
+    }
+
+    /// Records a completed upload into both the rolling 24-hour ledger and the calendar-day history map.
+    public mutating func recordUpload(bytes: Int64, at date: Date = Date()) {
+        guard bytes > 0 else { return }
+        let key = Self.dayKey(for: date)
+        dailyUploadedBytes[key, default: 0] += bytes
+        recentUploads.append(UploadLedgerEntry(timestamp: date, bytes: bytes))
+        // Keep ledger compact (retain 48 hours of entries)
+        let cutoff = date.addingTimeInterval(-(Self.rollingQuotaWindowSeconds * 2))
+        recentUploads.removeAll { $0.timestamp < cutoff }
+    }
+
+    /// Rolling 24-hour upload total, respecting Google Drive's 24-hour quota window.
+    /// Takes `max` with today's calendar bucket so pre-upgrade uploads from earlier today are never undercounted.
+    public func uploadedBytesLast24Hours(at date: Date = Date()) -> Int64 {
+        let cutoff = date.addingTimeInterval(-Self.rollingQuotaWindowSeconds)
+        let rollingSum = recentUploads
+            .filter { $0.timestamp > cutoff && $0.timestamp <= date }
+            .reduce(Int64(0)) { $0 + $1.bytes }
+        return max(rollingSum, uploadedBytesToday(at: date))
+    }
+
+    /// Estimates when enough bytes will age out of the rolling 24-hour window to drop below `capBytes`.
+    public func nextQuotaAvailabilityDate(
+        capBytes: Int64,
+        at date: Date = Date(),
+        calendar: Calendar = .current
+    ) -> Date? {
+        let currentUsage = uploadedBytesLast24Hours(at: date)
+        guard currentUsage >= capBytes else { return nil }
+
+        let cutoff = date.addingTimeInterval(-Self.rollingQuotaWindowSeconds)
+        let activeEntries = recentUploads
+            .filter { $0.timestamp > cutoff && $0.timestamp <= date }
+            .sorted { $0.timestamp < $1.timestamp }
+
+        let rollingSum = activeEntries.reduce(Int64(0)) { $0 + $1.bytes }
+        if rollingSum >= capBytes {
+            var remaining = rollingSum
+            for entry in activeEntries {
+                remaining -= entry.bytes
+                if remaining < capBytes {
+                    return entry.timestamp.addingTimeInterval(Self.rollingQuotaWindowSeconds)
+                }
+            }
+            if let last = activeEntries.last {
+                return last.timestamp.addingTimeInterval(Self.rollingQuotaWindowSeconds)
+            }
+        }
+
+        // Legacy fallback if cap was reached purely via pre-upgrade calendar-day totals
+        return calendar.nextDate(
+            after: date,
+            matching: DateComponents(hour: 0, minute: 0, second: 0),
+            matchingPolicy: .nextTime
+        )
     }
 }
 

@@ -106,6 +106,8 @@ final class MediaMigrationModel {
     var isRunning = false
     var pauseAfterCurrent = false
     var isWaitingForWindow = false
+    var isWaitingForQuota = false
+    var quotaPauseUntil: Date?
     var isWaitingForNetwork = false
     var isNetworkOnline = true
     var overrideBlackout = false
@@ -213,6 +215,10 @@ final class MediaMigrationModel {
 
     var uploadedBytesToday: Int64 {
         state.uploadedBytesToday()
+    }
+
+    var uploadedBytesLast24Hours: Int64 {
+        state.uploadedBytesLast24Hours()
     }
 
     var inBlackoutNow: Bool {
@@ -424,6 +430,8 @@ final class MediaMigrationModel {
         isRunning = true
         pauseAfterCurrent = false
         isWaitingForWindow = false
+        isWaitingForQuota = false
+        quotaPauseUntil = nil
         isWaitingForNetwork = false
         activeBatchTotal = 0
         activeBatchCompleted = 0
@@ -451,6 +459,8 @@ final class MediaMigrationModel {
         isRunning = true
         pauseAfterCurrent = false
         isWaitingForWindow = false
+        isWaitingForQuota = false
+        quotaPauseUntil = nil
         isWaitingForNetwork = false
         activeBatchTotal = filenames.count
         activeBatchCompleted = 0
@@ -468,7 +478,7 @@ final class MediaMigrationModel {
     /// Graceful pause: finishes the active movie cleanly (upload + checksum + Migrated move) before stopping.
     func requestGracefulPause(onToast: @escaping (String) -> Void) {
         guard isRunning else { return }
-        if activeProgress == nil || isWaitingForWindow || isWaitingForNetwork {
+        if activeProgress == nil || isWaitingForWindow || isWaitingForQuota || isWaitingForNetwork {
             stopImmediately()
             onToast("Migration queue paused.")
             return
@@ -483,6 +493,8 @@ final class MediaMigrationModel {
         isRunning = false
         pauseAfterCurrent = false
         isWaitingForWindow = false
+        isWaitingForQuota = false
+        quotaPauseUntil = nil
         isWaitingForNetwork = false
         activeBatchTotal = 0
         activeBatchCompleted = 0
@@ -524,16 +536,22 @@ final class MediaMigrationModel {
                 if !isRunning || pauseAfterCurrent || Task.isCancelled { break }
             }
 
-            // 2. Daily Quota Guard (for full queue runs)
-            if !isTargetedBatch && state.uploadedBytesToday() >= state.config.dailyQuotaCapBytes {
-                isWaitingForWindow = true
+            // 2. Rolling 24-Hour Quota Guard (for full queue runs)
+            if !isTargetedBatch && state.uploadedBytesLast24Hours() >= state.config.dailyQuotaCapBytes {
+                isWaitingForQuota = true
                 activeProgress = nil
-                appendLog("Daily upload cap (\(Int(state.config.dailyQuotaCapGB)) GB) reached. Waiting for next day…")
-                while isRunning && !pauseAfterCurrent && !Task.isCancelled && state.uploadedBytesToday() >= state.config.dailyQuotaCapBytes {
+                let nextSlot = state.nextQuotaAvailabilityDate(capBytes: state.config.dailyQuotaCapBytes)
+                quotaPauseUntil = nextSlot
+                let resumeNote = nextSlot.map { " Next slot opens around \(formatResumeDateTime($0))." } ?? ""
+                appendLog("Rolling 24h upload cap (\(Int(state.config.dailyQuotaCapGB)) GB) reached.\(resumeNote) Auto-resuming when quota frees…")
+                while isRunning && !pauseAfterCurrent && !Task.isCancelled && state.uploadedBytesLast24Hours() >= state.config.dailyQuotaCapBytes {
+                    quotaPauseUntil = state.nextQuotaAvailabilityDate(capBytes: state.config.dailyQuotaCapBytes)
                     try? await Task.sleep(for: .seconds(60))
                 }
-                isWaitingForWindow = false
+                isWaitingForQuota = false
+                quotaPauseUntil = nil
                 if !isRunning || pauseAfterCurrent || Task.isCancelled { break }
+                appendLog("Rolling 24h quota available — resuming migration queue.")
             }
 
             // 2b. Internet Connectivity Guard (pauses cleanly while offline, auto-resumes when back)
@@ -573,7 +591,7 @@ final class MediaMigrationModel {
                     onToast("Completed \(count) selected \(count == 1 ? "movie" : "movies").")
                 } else {
                     appendLog("All queued movies are complete!")
-                    onToast("Media Migration queue complete.")
+                    onToast("Migration queue complete.")
                 }
                 break
             }
@@ -632,8 +650,7 @@ final class MediaMigrationModel {
                 if isTargetedBatch {
                     activeBatchCompleted += 1
                 }
-                let dayKey = MediaMigrationState.dayKey()
-                state.dailyUploadedBytes[dayKey, default: 0] += result.uploadedBytes
+                state.recordUpload(bytes: result.uploadedBytes)
                 save()
                 refreshStorageUsage()
 
@@ -650,6 +667,39 @@ final class MediaMigrationModel {
                 }
                 save()
                 break
+            } catch MediaMigrationError.googleQuotaExceeded {
+                // Keep movie pending (not failed) and pause cleanly before auto-resuming
+                if let i = state.items.firstIndex(where: { $0.filename == item.filename }) {
+                    state.items[i].stage = .pending
+                    state.items[i].errorMessage = nil
+                }
+                if isTargetedBatch {
+                    remainingTargets.insert(item.filename, at: 0)
+                }
+                save()
+
+                // Probe every 60 min (or sooner if rolling ledger predicts an earlier slot >= 5 min away)
+                let now = Date()
+                let defaultResume = now.addingTimeInterval(3600)
+                let resumeAt: Date = {
+                    if let predicted = state.nextQuotaAvailabilityDate(capBytes: state.config.dailyQuotaCapBytes, at: now),
+                       predicted > now.addingTimeInterval(300),
+                       predicted < defaultResume {
+                        return predicted
+                    }
+                    return defaultResume
+                }()
+                isWaitingForQuota = true
+                quotaPauseUntil = resumeAt
+                activeProgress = nil
+                appendLog("Google Drive 750 GB limit hit on \(item.filename). Kept pending — pausing until \(formatResumeDateTime(resumeAt)) before auto-retrying…")
+                while isRunning && !pauseAfterCurrent && !Task.isCancelled && Date() < resumeAt {
+                    try? await Task.sleep(for: .seconds(30))
+                }
+                isWaitingForQuota = false
+                quotaPauseUntil = nil
+                if !isRunning || pauseAfterCurrent || Task.isCancelled { break }
+                appendLog("Quota cooldown finished — auto-resuming migration queue.")
             } catch {
                 if let i = state.items.firstIndex(where: { $0.filename == item.filename }) {
                     state.items[i].stage = .failed
@@ -662,6 +712,8 @@ final class MediaMigrationModel {
         isRunning = false
         pauseAfterCurrent = false
         isWaitingForWindow = false
+        isWaitingForQuota = false
+        quotaPauseUntil = nil
         isWaitingForNetwork = false
         activeBatchTotal = 0
         activeBatchCompleted = 0
@@ -770,6 +822,17 @@ final class MediaMigrationModel {
         if h == 12 { return "12:00 PM" }
         return "\(h - 12):00 PM"
     }
+
+    func formatResumeDateTime(_ date: Date) -> String {
+        let f = DateFormatter()
+        if Calendar.current.isDateInToday(date) {
+            f.dateStyle = .none
+            f.timeStyle = .short
+        } else {
+            f.dateFormat = "EEE h:mm a"
+        }
+        return f.string(from: date)
+    }
 }
 
 struct MediaMigrationView: View {
@@ -793,7 +856,7 @@ struct MediaMigrationView: View {
                     Image(systemName: "film.stack")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(theme.accentColor.swiftUIColor)
-                    Text("Media Migration")
+                    Text("Migration")
                         .font(.system(size: 15, weight: .semibold))
                     statusPill
                 }
@@ -894,7 +957,13 @@ struct MediaMigrationView: View {
                     }
 
                     Button {
-                        showStartQueueSheet = true
+                        if migration.state.config.autoTriggerJellyfinScan
+                            && model.externalDrives.jellyfinConfig.isEnabled
+                            && JellyfinKeychainStore().loadAPIKey().isEmpty {
+                            model.showMissingAPIKeysSheet = true
+                        } else {
+                            showStartQueueSheet = true
+                        }
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "play.fill")
@@ -936,9 +1005,14 @@ struct MediaMigrationView: View {
                 )
                 Divider().frame(height: 28)
                 metricCell(
-                    title: "Today's Upload",
-                    value: "\(formatBytes(migration.uploadedBytesToday)) / \(Int(migration.state.config.dailyQuotaCapGB)) GB",
-                    accent: .primary
+                    title: "24h Upload",
+                    value: "\(formatBytes(migration.uploadedBytesLast24Hours)) / \(Int(migration.state.config.dailyQuotaCapGB)) GB",
+                    accent: migration.isWaitingForQuota ? .orange : .primary
+                )
+                .help(
+                    "Rolling 24-hour upload usage: \(formatBytes(migration.uploadedBytesLast24Hours)) / \(Int(migration.state.config.dailyQuotaCapGB)) GB (Google Drive cap is 750 GB / 24h)\n"
+                    + "Calendar today: \(formatBytes(migration.uploadedBytesToday))"
+                    + (migration.quotaPauseUntil.map { "\nNext auto-resume: \(migration.formatResumeDateTime($0))" } ?? "")
                 )
                 Divider().frame(height: 28)
                 metricCell(
@@ -1170,6 +1244,12 @@ struct MediaMigrationView: View {
             if migration.isWaitingForNetwork {
                 return ("Waiting for Internet", .orange)
             }
+            if migration.isWaitingForQuota {
+                if let until = migration.quotaPauseUntil {
+                    return ("Paused (Quota · \(migration.formatResumeDateTime(until)))", .orange)
+                }
+                return ("Paused (24h Quota)", .orange)
+            }
             if migration.isWaitingForWindow {
                 return ("Paused (No-Run Window)", .orange)
             }
@@ -1298,21 +1378,10 @@ struct MediaMigrationView: View {
             }
         } label: {
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
-                    Text("Network")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    if let sample = migration.networkQuality {
-                        Circle()
-                            .fill(ratingColor(sample.rating))
-                            .frame(width: 6, height: 6)
-                        Text(sample.rating.rawValue)
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(ratingColor(sample.rating))
-                            .lineLimit(1)
-                    }
-                }
+                Text("Network")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
 
                 if migration.isTestingNetwork {
                     HStack(spacing: 5) {
@@ -1964,7 +2033,7 @@ struct MediaMigrationView: View {
                     .foregroundStyle(theme.accentColor.swiftUIColor)
                 Text(usesSelection
                      ? "Start Selected Queue (\(targetItems.count) \(targetItems.count == 1 ? "Movie" : "Movies"))"
-                     : "Start Media Migration Queue")
+                     : "Start Migration Queue")
                     .font(.system(size: 16, weight: .semibold))
             }
 
