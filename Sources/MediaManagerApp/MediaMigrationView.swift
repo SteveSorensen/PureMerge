@@ -1491,7 +1491,7 @@ struct MediaMigrationView: View {
                         Text("Measured")
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Text(formatShortTime(sample.measuredAt) + (sample.interfaceName.map { " · \($0)" } ?? ""))
+                        Text(formatShortTime(sample.measuredAt))
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
                     }
